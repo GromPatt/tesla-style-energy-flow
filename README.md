@@ -62,7 +62,7 @@ You can set the card up from the visual editor. YAML is only needed if you prefe
 
 ### Visual editor
 
-Open the card's editor. The sensor dropdowns are grouped by Solar, Grid, Battery, Home, the cars, and Heat pump. Frame height, wire colours, and the water tank stay off until you turn on **Use the new layout options**, or change one of those controls.
+Open the card's editor. The sensor dropdowns are grouped by Solar, Grid, Battery, Home, the cars, and Heat pump. Frame height, wire colours, the water tank, and tap actions stay hidden until you turn on **Use the new layout options**.
 
 ![Card editor, with wire colours and the Edit visually button](docs/screenshots/ui-card-editor.png)
 
@@ -174,9 +174,10 @@ Hard-refresh the browser after copying files.
 
 Open the card and choose **Edit visually**. The page is the one shown under [Visual editor](#visual-editor). It starts with the inverter node, the labels, and every wire switched on.
 
-- Drag the yellow inverter dot to the inverter or switchboard on the picture.
+- Drag the yellow inverter dot to the inverter or switchboard on the picture. Once the inverter has been placed, each linked wire meets that dot, and the moving trail follows the energy: solar onto the inverter, grid import onto the inverter, grid export out to the grid, battery discharge onto the inverter, and battery charging into the battery. The separate solar-to-grid, solar-to-battery, and grid-to-battery legs are folded onto those device wires.
 - Drag a green dot to move that device's name and kW. Names and plain kW values are centred on the dot. On the battery and the car, the kW ends at the dot and the percent starts just after it.
-- Drag the red points to lay the wire. Point 0 sits on the inverter when Hub is ticked. The last point sits on the device.
+- Drag the red points to lay the wire. Point 1 stays point 1. Select the wire, then tick **Start at inverter** to add point 0 at the inverter, in front of point 1. Point 0 stays on the inverter and cannot be dragged away. Untick **Start at inverter** and the line starts again at point 1. The last point sits on the device. **Show All** and **Show None** only change which wires are visible while editing.
+- The selected point has a yellow ring. Click a section of the wire to choose that section. Blue dots are bend handles. Drag one to shape a curve. **Curve** bends the selected section, and **Straighten** makes it straight again. **Add** and **Remove** keep the curves already on that wire.
 - Guides are off until you tick **Guides**. The blue dots are the two ends of the guide line.
 
 Choose **Apply layout**, then save the dashboard.
@@ -189,7 +190,7 @@ In the card's **General** section, turn on **Use the new layout options** first.
 
 - **Frame height** is the window height when the width is 600. The original house uses 460. The optional sample pictures are 4:3, and 450 shows that whole house. A wider photo usually wants something nearer 340–400.
 - **Top matte / crop** and **Bottom matte / crop**: a positive number adds a solid band, a negative number cuts into the sky or the ground.
-- **Matte colour** is the solid band. Leave it blank to use the card background.
+- **Matte colour** is the solid band. Pick a colour, or use **Card colour** to match the card background.
 
 The house photo, the labels, and the wires scale together, so cropping does not slide the words off the roof.
 
@@ -212,7 +213,7 @@ wire_colors:
 
 Copy `dist/overlays/water_tank_empty.png`, `water_tank_25.png`, `water_tank_50.png`, and `water_tank_100.png` to `/config/www/community/tesla-style-energy-flow/overlays/`.
 
-In **Water tank overlay**, pick your level sensor and the entity that should open on tap. Changing a tank field turns the new layout options on. The level sensor should be a percent, or a ratio from 0 to 1. A reading in metres or litres is not scaled. On the optional sample house the box already sits on the green tank. For your own photo, move X, Y, width, and height until it covers the tank. The editor does not fill in anyone else's sensor names. Device taps stay off until `layout_extras: true` and a `node_actions` entry are both set.
+In **Water tank overlay**, pick your level sensor and the entity that should open on tap. Turn on **Use the new layout options** first, then the water tank fields appear. The level sensor should be a percent, or a ratio from 0 to 1. A reading in metres or litres is not scaled. On the optional sample house the box already sits on the green tank. For your own photo, move X, Y, width, and height until it covers the tank. The editor does not fill in anyone else's sensor names. Device taps stay off until `layout_extras: true` and a `node_actions` entry are both set.
 
 ### Second car
 

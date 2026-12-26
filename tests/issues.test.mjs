@@ -183,9 +183,15 @@ assert.equal(leftoverTaps._resolveNodeAction('solar', 'tap').action, 'more-info'
 const editor = new Editor();
 editor.setConfig({ language: 'en' });
 assert.match(editor.shadowRoot.innerHTML, /data-path="battery_label"/);
+assert.doesNotMatch(editor.shadowRoot.innerHTML, /data-path="inactive_label_opacity"/);
+assert.doesNotMatch(editor.shadowRoot.innerHTML, /data-path="node_actions\.solar\.action"/);
+assert.doesNotMatch(editor.shadowRoot.innerHTML, /data-path="scene_matte_color"/);
+assert.match(editor.shadowRoot.innerHTML, /Use the new layout options/);
+assert.match(editor.shadowRoot.innerHTML, /data-path="ev_show_when_away"/);
+editor.setConfig({ language: 'en', layout_extras: true });
 assert.match(editor.shadowRoot.innerHTML, /data-path="inactive_label_opacity"/);
 assert.match(editor.shadowRoot.innerHTML, /data-path="node_actions\.solar\.action"/);
-assert.match(editor.shadowRoot.innerHTML, /data-path="ev_show_when_away"/);
+assert.match(editor.shadowRoot.innerHTML, /type="color" data-path="scene_matte_color"/);
 editor._applyEditorValue('node_actions.battery.action', 'navigate');
 assert.equal(editor._config.layout_extras, true, 'choosing a tap action turns the layout options on');
 assert.equal(editor._config.node_actions.battery.action, 'navigate');

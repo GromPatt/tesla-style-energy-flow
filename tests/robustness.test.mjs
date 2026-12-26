@@ -31,7 +31,7 @@ const Editor = elements.get('tesla-style-energy-flow-editor');
 assert.ok(Card, 'card element is registered');
 assert.ok(Editor, 'editor element is registered');
 assert.ok(elements.get('flexit-tesla-style-energy-flow'), 'flexit alias stays registered');
-assert.ok(elements.get('benjamin-energy-flow'), 'benjamin alias stays registered');
+assert.equal(elements.get('benjamin-energy-flow'), undefined, 'the public card does not register benjamin-energy-flow');
 
 const W = (value, unit = 'W') => ({ state: String(value), attributes: { unit_of_measurement: unit } });
 const stockEntities = {

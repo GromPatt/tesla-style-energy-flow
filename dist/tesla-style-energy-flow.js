@@ -4,7 +4,7 @@
 (function () {
   const CARD_TYPE = 'tesla-style-energy-flow';
   // Extra element names so older dashboards keep working.
-  const CARD_ALIASES = Object.freeze(['flexit-tesla-style-energy-flow', 'benjamin-energy-flow']);
+  const CARD_ALIASES = Object.freeze(['flexit-tesla-style-energy-flow']);
   const FLOW_MIN_W = 50;
   const EDITOR_UPDATE_DEBOUNCE_MS = 500;
   const EDITOR_ENTITY_DOMAINS = new Set(['sensor', 'switch', 'binary_sensor', 'device_tracker', 'person', 'input_boolean', 'weather', 'sun']);
@@ -2300,7 +2300,9 @@
     battery: Object.freeze({ x: 314, y: 330 }),
     ev: Object.freeze({ x: 184, y: 332 }),
     ev2: Object.freeze({ x: 106, y: 316 }),
-    'heat-pump': Object.freeze({ x: 445, y: 365 })
+    'heat-pump': Object.freeze({ x: 445, y: 365 }),
+    // Classic wires meet at this junction. The photoreal inverter is elsewhere.
+    inverter: Object.freeze({ x: 352, y: 338 })
   });
 
   // The dual-charging renders are 1376x768 (vs 1536x1024 for every other scene)
@@ -2429,9 +2431,10 @@
         ...(userMap[pngKey] || {}),
         ...(userMap[sceneKey] || {})
       };
-      return Object.keys(sceneProfile).length
+      const profile = Object.keys(sceneProfile).length
         ? { ...configProfile, ...sceneProfile }
         : configProfile;
+      return usesHubWiring(cfg) ? orientWiresHubFirst(cfg, sceneKey, profile) : profile;
     }
     // Sample-house wires come from the scene profile. A leftover original-house
     // fallback must not cover them. A path the user actually changed still wins.
@@ -2449,7 +2452,29 @@
       ...(userMap[pngKey] || {}),
       ...(userMap[sceneKey] || {})
     };
-    return orientHubFirstProfile(profile);
+    return orientWiresHubFirst(cfg, sceneKey, orientHubFirstProfile(profile));
+  }
+
+  function hasExplicitInverter(config) {
+    const map = config && config.scene_node_map;
+    if (!map || typeof map !== 'object') return false;
+    return Object.values(map).some((scene) => {
+      const inverter = scene && scene.inverter;
+      return inverter && Number.isFinite(parseFloat(inverter.x)) && Number.isFinite(parseFloat(inverter.y));
+    });
+  }
+
+  // The sample house always uses one cable per device. The original house does
+  // too once the inverter has been placed or the new layout options are on.
+  function usesHubWiring(config) {
+    const cfg = config || {};
+    return resolveSceneStyle(cfg) === 'photoreal' || cfg.layout_extras === true || hasExplicitInverter(cfg);
+  }
+
+  function wireIsHubLinked(config, pathId) {
+    const links = (config && config.wire_hub_links) || {};
+    if (Object.prototype.hasOwnProperty.call(links, pathId)) return !!links[pathId];
+    return !!DEFAULT_WIRE_HUB_LINKS[pathId];
   }
 
   // Stock solar/grid/battery paths were drawn device → junction. The card and
@@ -2540,6 +2565,85 @@
     return out;
   }
 
+  function reverseEditablePath(d) {
+    const path = parseEditablePath(d);
+    if (!path || !path.segs.length) return d;
+    const last = path.segs[path.segs.length - 1];
+    const segs = [];
+    for (let s = path.segs.length - 1; s >= 0; s -= 1) {
+      const seg = path.segs[s];
+      const from = s === 0 ? path.start : path.segs[s - 1];
+      if (seg.cmd === 'Q') segs.push({ cmd: 'Q', cx: seg.cx, cy: seg.cy, x: from.x, y: from.y });
+      else if (seg.cmd === 'C') segs.push({ cmd: 'C', c1x: seg.c2x, c1y: seg.c2y, c2x: seg.c1x, c2y: seg.c1y, x: from.x, y: from.y });
+      else segs.push({ cmd: 'L', x: from.x, y: from.y });
+    }
+    return serializeEditablePath({ start: { x: last.x, y: last.y }, segs });
+  }
+
+  function pathDistance(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  // True when the first endpoint is the inverter end of this wire.
+  function wireStartsAtHub(d, hub, device, deviceFirstWhenUnclear) {
+    const path = parseEditablePath(d);
+    if (!path || !path.segs.length) return true;
+    const start = path.start;
+    const end = path.segs[path.segs.length - 1];
+    const startHub = pathDistance(start, hub);
+    const endHub = pathDistance(end, hub);
+    if (startHub <= 8 && endHub > 8) return true;
+    if (endHub <= 8 && startHub > 8) return false;
+    const startScore = startHub - pathDistance(start, device);
+    const endScore = endHub - pathDistance(end, device);
+    if (Math.abs(startScore - endScore) < 16) return !deviceFirstWhenUnclear;
+    return startScore < endScore;
+  }
+
+  function snapEditableStartToHub(d, hub) {
+    const path = parseEditablePath(d);
+    if (!path || !path.segs.length) return d;
+    const dx = hub.x - path.start.x;
+    const dy = hub.y - path.start.y;
+    if (Math.hypot(dx, dy) < 0.4) return d;
+    path.start = { x: hub.x, y: hub.y };
+    const first = path.segs[0];
+    if (first.cmd === 'Q') {
+      first.cx += dx;
+      first.cy += dy;
+    } else if (first.cmd === 'C') {
+      first.c1x += dx;
+      first.c1y += dy;
+    }
+    return serializeEditablePath(path);
+  }
+
+  // Point 0 becomes the inverter end. Linked wires are pulled onto the inverter
+  // so a hub that was dragged from the old junction still meets every linked cable.
+  function orientWiresHubFirst(config, sceneKey, profile) {
+    const out = { ...(profile || {}) };
+    const hub = resolveNodeOrigin(config, 'inverter', sceneKey);
+    const classic = resolveSceneStyle(config) !== 'photoreal';
+    WIRING_PATH_IDS.forEach((id) => {
+      const d = out[id];
+      if (typeof d !== 'string' || !d.trim()) return;
+      const deviceKey = WIRING_PATH_DEVICE[id];
+      const device = resolveNodeOrigin(config, deviceKey, sceneKey);
+      const deviceFirstWhenUnclear = classic && HUB_FIRST_PATH_IDS.has(id);
+      let next = d;
+      // Only a started line is turned toward the inverter. An unstarted line
+      // keeps point 1 where the user left it.
+      if (wireIsHubLinked(config, id)) {
+        if (!wireStartsAtHub(next, hub, device, deviceFirstWhenUnclear)) {
+          next = reverseEditablePath(next);
+        }
+        next = linkEditablePathToHub(next, hub);
+      }
+      out[id] = next;
+    });
+    return out;
+  }
+
   function orientHubFirstProfile(profile) {
     const stock = stockDeviceFirstPathSet();
     const out = { ...(profile || {}) };
@@ -2572,6 +2676,8 @@
     }
     const handles = [];
     let i = 0;
+    let segment = -1;
+    let started = false;
     while (i < tokens.length) {
       const token = tokens[i];
       if (token.type !== 'cmd') {
@@ -2581,42 +2687,52 @@
       const cmd = token.value.toUpperCase();
       i += 1;
       if (cmd === 'Z') continue;
-      const takePoint = () => {
+      const takePoint = (role, seg) => {
         if (tokens[i]?.type !== 'num' || tokens[i + 1]?.type !== 'num') return null;
-        const handle = { xIndex: i, yIndex: i + 1, x: tokens[i].value, y: tokens[i + 1].value };
+        const handle = { xIndex: i, yIndex: i + 1, x: tokens[i].value, y: tokens[i + 1].value, role, segment: seg };
         i += 2;
         return handle;
       };
+      const pushPoint = (handle) => {
+        if (handle) handles.push(handle);
+        return handle;
+      };
       if (cmd === 'M' || cmd === 'L' || cmd === 'T') {
-        const point = takePoint();
-        if (point) handles.push(point);
+        let first = true;
         while (tokens[i]?.type === 'num' && tokens[i + 1]?.type === 'num') {
-          const extra = takePoint();
-          if (extra) handles.push(extra);
-          else break;
+          if (cmd === 'M' && first && !started) {
+            pushPoint(takePoint('point', -1));
+            started = true;
+          } else {
+            segment += 1;
+            pushPoint(takePoint('point', segment));
+            started = true;
+          }
+          first = false;
         }
       } else if (cmd === 'Q' || cmd === 'S') {
-        const c1 = takePoint();
-        const end = takePoint();
-        if (c1) handles.push(c1);
-        if (end) handles.push(end);
         while (tokens[i]?.type === 'num' && tokens[i + 1]?.type === 'num') {
-          const nextC = takePoint();
-          const nextEnd = takePoint();
-          if (nextC) handles.push(nextC);
-          if (nextEnd) handles.push(nextEnd);
-          else break;
+          segment += 1;
+          const c1 = pushPoint(takePoint('control', segment));
+          const end = pushPoint(takePoint('point', segment));
+          started = true;
+          if (!c1 || !end) break;
         }
       } else if (cmd === 'C') {
-        const c1 = takePoint();
-        const c2 = takePoint();
-        const end = takePoint();
-        if (c1) handles.push(c1);
-        if (c2) handles.push(c2);
-        if (end) handles.push(end);
+        while (tokens[i]?.type === 'num' && tokens[i + 1]?.type === 'num') {
+          segment += 1;
+          const c1 = pushPoint(takePoint('control', segment));
+          const c2 = pushPoint(takePoint('control', segment));
+          const end = pushPoint(takePoint('point', segment));
+          started = true;
+          if (!c1 || !c2 || !end) break;
+        }
       } else if (cmd === 'H' || cmd === 'V') {
         // Skip single-axis commands — not used by stock paths.
-        while (tokens[i]?.type === 'num') i += 1;
+        while (tokens[i]?.type === 'num') {
+          segment += 1;
+          i += 1;
+        }
       } else if (cmd === 'A') {
         while (tokens[i]?.type === 'num') i += 1;
       }
@@ -2637,6 +2753,357 @@
     return out.trim();
   }
 
+  // Editable wires keep straight (L) and curved (Q/C) segments apart.
+  function parseEditablePath(d) {
+    const { tokens } = parsePathHandles(d);
+    let i = 0;
+    let cx = 0;
+    let cy = 0;
+    let start = null;
+    let prev = '';
+    let lastCtrl = null;
+    const segs = [];
+    const abs = (value, base, rel) => (rel ? base + value : value);
+    while (i < tokens.length) {
+      if (tokens[i].type !== 'cmd') return null;
+      const raw = tokens[i].value;
+      const cmd = raw.toUpperCase();
+      const rel = raw !== cmd;
+      i += 1;
+      const nums = [];
+      while (tokens[i]?.type === 'num') {
+        nums.push(tokens[i].value);
+        i += 1;
+      }
+      if (cmd === 'M') {
+        if (nums.length < 2 || start) return null;
+        cx = abs(nums[0], cx, rel);
+        cy = abs(nums[1], cy, rel);
+        start = { x: cx, y: cy };
+        for (let k = 2; k + 1 < nums.length; k += 2) {
+          cx = abs(nums[k], cx, rel);
+          cy = abs(nums[k + 1], cy, rel);
+          segs.push({ cmd: 'L', x: cx, y: cy });
+        }
+        prev = 'M';
+        lastCtrl = null;
+      } else if (!start) {
+        return null;
+      } else if (cmd === 'L') {
+        for (let k = 0; k + 1 < nums.length; k += 2) {
+          cx = abs(nums[k], cx, rel);
+          cy = abs(nums[k + 1], cy, rel);
+          segs.push({ cmd: 'L', x: cx, y: cy });
+        }
+        prev = 'L';
+        lastCtrl = null;
+      } else if (cmd === 'H') {
+        nums.forEach((n) => {
+          cx = abs(n, cx, rel);
+          segs.push({ cmd: 'L', x: cx, y: cy });
+        });
+        prev = 'L';
+        lastCtrl = null;
+      } else if (cmd === 'V') {
+        nums.forEach((n) => {
+          cy = abs(n, cy, rel);
+          segs.push({ cmd: 'L', x: cx, y: cy });
+        });
+        prev = 'L';
+        lastCtrl = null;
+      } else if (cmd === 'Q') {
+        for (let k = 0; k + 3 < nums.length; k += 4) {
+          const qx = abs(nums[k], cx, rel);
+          const qy = abs(nums[k + 1], cy, rel);
+          cx = abs(nums[k + 2], cx, rel);
+          cy = abs(nums[k + 3], cy, rel);
+          segs.push({ cmd: 'Q', cx: qx, cy: qy, x: cx, y: cy });
+          lastCtrl = { x: qx, y: qy };
+        }
+        prev = 'Q';
+      } else if (cmd === 'T') {
+        for (let k = 0; k + 1 < nums.length; k += 2) {
+          const qx = (prev === 'Q' || prev === 'T') && lastCtrl ? (2 * cx - lastCtrl.x) : cx;
+          const qy = (prev === 'Q' || prev === 'T') && lastCtrl ? (2 * cy - lastCtrl.y) : cy;
+          cx = abs(nums[k], cx, rel);
+          cy = abs(nums[k + 1], cy, rel);
+          segs.push({ cmd: 'Q', cx: qx, cy: qy, x: cx, y: cy });
+          lastCtrl = { x: qx, y: qy };
+          prev = 'T';
+        }
+      } else if (cmd === 'C') {
+        for (let k = 0; k + 5 < nums.length; k += 6) {
+          const c1x = abs(nums[k], cx, rel);
+          const c1y = abs(nums[k + 1], cy, rel);
+          const c2x = abs(nums[k + 2], cx, rel);
+          const c2y = abs(nums[k + 3], cy, rel);
+          cx = abs(nums[k + 4], cx, rel);
+          cy = abs(nums[k + 5], cy, rel);
+          segs.push({ cmd: 'C', c1x, c1y, c2x, c2y, x: cx, y: cy });
+          lastCtrl = { x: c2x, y: c2y };
+        }
+        prev = 'C';
+      } else if (cmd === 'S') {
+        for (let k = 0; k + 3 < nums.length; k += 4) {
+          const c1x = (prev === 'C' || prev === 'S') && lastCtrl ? (2 * cx - lastCtrl.x) : cx;
+          const c1y = (prev === 'C' || prev === 'S') && lastCtrl ? (2 * cy - lastCtrl.y) : cy;
+          const c2x = abs(nums[k], cx, rel);
+          const c2y = abs(nums[k + 1], cy, rel);
+          cx = abs(nums[k + 2], cx, rel);
+          cy = abs(nums[k + 3], cy, rel);
+          segs.push({ cmd: 'C', c1x, c1y, c2x, c2y, x: cx, y: cy });
+          lastCtrl = { x: c2x, y: c2y };
+          prev = 'S';
+        }
+      } else {
+        return null;
+      }
+    }
+    return start ? { start, segs } : null;
+  }
+
+  function serializeEditablePath(path) {
+    if (!path || !path.start) return '';
+    const n = fmtPathNum;
+    let out = `M ${n(path.start.x)} ${n(path.start.y)}`;
+    path.segs.forEach((seg) => {
+      if (seg.cmd === 'Q') out += ` Q ${n(seg.cx)} ${n(seg.cy)} ${n(seg.x)} ${n(seg.y)}`;
+      else if (seg.cmd === 'C') out += ` C ${n(seg.c1x)} ${n(seg.c1y)} ${n(seg.c2x)} ${n(seg.c2y)} ${n(seg.x)} ${n(seg.y)}`;
+      else out += ` L ${n(seg.x)} ${n(seg.y)}`;
+    });
+    return out;
+  }
+
+  function editableSegStart(path, index) {
+    return index <= 0 ? path.start : path.segs[index - 1];
+  }
+
+  function editableSegPoint(p0, seg, t) {
+    const u = 1 - t;
+    if (seg.cmd === 'Q') {
+      return {
+        x: u * u * p0.x + 2 * u * t * seg.cx + t * t * seg.x,
+        y: u * u * p0.y + 2 * u * t * seg.cy + t * t * seg.y
+      };
+    }
+    if (seg.cmd === 'C') {
+      return {
+        x: u * u * u * p0.x + 3 * u * u * t * seg.c1x + 3 * u * t * t * seg.c2x + t * t * t * seg.x,
+        y: u * u * u * p0.y + 3 * u * u * t * seg.c1y + 3 * u * t * t * seg.c2y + t * t * t * seg.y
+      };
+    }
+    return { x: p0.x + (seg.x - p0.x) * t, y: p0.y + (seg.y - p0.y) * t };
+  }
+
+  function midpointOf(a, b) {
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+
+  // Segment touched by a handle. The start uses the first segment. Every other
+  // on-wire point uses the segment that arrives at it, so each point owns one section.
+  function editableSegmentIndex(d, handleIndex) {
+    const path = parseEditablePath(d);
+    const { handles } = parsePathHandles(d);
+    if (!path || !path.segs.length || !handles.length) return -1;
+    const index = handleIndex == null ? handles.length - 1 : handleIndex;
+    const handle = handles[index];
+    if (!handle) return path.segs.length - 1;
+    if (handle.role === 'control') return Math.min(path.segs.length - 1, Math.max(0, handle.segment));
+    if (handle.segment < 0) return 0;
+    return handle.segment;
+  }
+
+  function editableSegmentPath(d, segIndex) {
+    const path = parseEditablePath(d);
+    if (!path || !path.segs[segIndex]) return '';
+    return serializeEditablePath({
+      start: editableSegStart(path, segIndex),
+      segs: [path.segs[segIndex]]
+    });
+  }
+
+  function handleIndexForSegEnd(d, segIndex) {
+    const { handles } = parsePathHandles(d);
+    return handles.findIndex((handle) => handle.role === 'point' && handle.segment === segIndex);
+  }
+
+  function insertEditablePathPoint(d, handleIndex) {
+    const path = parseEditablePath(d);
+    if (!path) return { d, handleIndex };
+    const { handles } = parsePathHandles(d);
+    if (!path.segs.length) {
+      path.segs.push({ cmd: 'L', x: path.start.x + 24, y: path.start.y + 24 });
+      const next = serializeEditablePath(path);
+      return { d: next, handleIndex: handleIndexForSegEnd(next, 0) };
+    }
+    const index = handleIndex == null ? handles.length - 1 : handleIndex;
+    const handle = handles[index];
+    const atEnd = handle && handle.role === 'point' && handle.segment === path.segs.length - 1;
+    if (atEnd) {
+      const end = path.segs[path.segs.length - 1];
+      path.segs.push({ cmd: 'L', x: end.x + 24, y: end.y + 24 });
+      const next = serializeEditablePath(path);
+      return { d: next, handleIndex: handleIndexForSegEnd(next, path.segs.length - 1) };
+    }
+    const segIndex = editableSegmentIndex(d, handleIndex);
+    const seg = path.segs[segIndex];
+    const p0 = editableSegStart(path, segIndex);
+    let first;
+    let second;
+    if (seg.cmd === 'Q') {
+      const q0 = midpointOf(p0, { x: seg.cx, y: seg.cy });
+      const q1 = midpointOf({ x: seg.cx, y: seg.cy }, seg);
+      const mid = midpointOf(q0, q1);
+      first = { cmd: 'Q', cx: q0.x, cy: q0.y, x: mid.x, y: mid.y };
+      second = { cmd: 'Q', cx: q1.x, cy: q1.y, x: seg.x, y: seg.y };
+    } else if (seg.cmd === 'C') {
+      const a = midpointOf(p0, { x: seg.c1x, y: seg.c1y });
+      const b = midpointOf({ x: seg.c1x, y: seg.c1y }, { x: seg.c2x, y: seg.c2y });
+      const c = midpointOf({ x: seg.c2x, y: seg.c2y }, seg);
+      const e = midpointOf(a, b);
+      const f = midpointOf(b, c);
+      const mid = midpointOf(e, f);
+      first = { cmd: 'C', c1x: a.x, c1y: a.y, c2x: e.x, c2y: e.y, x: mid.x, y: mid.y };
+      second = { cmd: 'C', c1x: f.x, c1y: f.y, c2x: c.x, c2y: c.y, x: seg.x, y: seg.y };
+    } else {
+      const mid = midpointOf(p0, seg);
+      first = { cmd: 'L', x: mid.x, y: mid.y };
+      second = { cmd: 'L', x: seg.x, y: seg.y };
+    }
+    path.segs.splice(segIndex, 1, first, second);
+    const next = serializeEditablePath(path);
+    return { d: next, handleIndex: handleIndexForSegEnd(next, segIndex) };
+  }
+
+  function mergedEditableSeg(path, prevIndex) {
+    const prev = path.segs[prevIndex];
+    const next = path.segs[prevIndex + 1];
+    const a = editableSegStart(path, prevIndex);
+    if (prev.cmd === 'L' && next.cmd === 'L') return { cmd: 'L', x: next.x, y: next.y };
+    const samples = [];
+    const steps = 8;
+    for (let s = 0; s <= steps; s += 1) samples.push(editableSegPoint(a, prev, s / steps));
+    for (let s = 1; s <= steps; s += 1) samples.push(editableSegPoint(prev, next, s / steps));
+    let total = 0;
+    const lengths = [0];
+    for (let s = 1; s < samples.length; s += 1) {
+      total += Math.hypot(samples[s].x - samples[s - 1].x, samples[s].y - samples[s - 1].y);
+      lengths.push(total);
+    }
+    let mid = samples[Math.floor(samples.length / 2)];
+    const half = total / 2;
+    for (let s = 1; s < samples.length; s += 1) {
+      if (lengths[s] >= half) {
+        const span = lengths[s] - lengths[s - 1] || 1;
+        const t = (half - lengths[s - 1]) / span;
+        mid = {
+          x: samples[s - 1].x + (samples[s].x - samples[s - 1].x) * t,
+          y: samples[s - 1].y + (samples[s].y - samples[s - 1].y) * t
+        };
+        break;
+      }
+    }
+    return {
+      cmd: 'Q',
+      cx: 2 * mid.x - 0.5 * (a.x + next.x),
+      cy: 2 * mid.y - 0.5 * (a.y + next.y),
+      x: next.x,
+      y: next.y
+    };
+  }
+
+  function removeEditablePathPoint(d, handleIndex) {
+    const path = parseEditablePath(d);
+    const { handles } = parsePathHandles(d);
+    const handle = handles[handleIndex];
+    if (!path || !handle || !path.segs.length) return { d, handleIndex };
+    if (handle.role === 'control') {
+      const seg = path.segs[handle.segment];
+      if (!seg) return { d, handleIndex };
+      path.segs[handle.segment] = { cmd: 'L', x: seg.x, y: seg.y };
+      const next = serializeEditablePath(path);
+      return { d: next, handleIndex: handleIndexForSegEnd(next, handle.segment) };
+    }
+    if (path.segs.length < 2) return { d, handleIndex };
+    if (handle.segment < 0) {
+      const first = path.segs.shift();
+      path.start = { x: first.x, y: first.y };
+      return { d: serializeEditablePath(path), handleIndex: 0 };
+    }
+    if (handle.segment === path.segs.length - 1) {
+      path.segs.pop();
+      const next = serializeEditablePath(path);
+      return { d: next, handleIndex: handleIndexForSegEnd(next, path.segs.length - 1) };
+    }
+    const merged = mergedEditableSeg(path, handle.segment);
+    path.segs.splice(handle.segment, 2, merged);
+    const next = serializeEditablePath(path);
+    return { d: next, handleIndex: handleIndexForSegEnd(next, handle.segment) };
+  }
+
+  function editableSegmentIsCurve(d, handleIndex) {
+    const path = parseEditablePath(d);
+    const segIndex = editableSegmentIndex(d, handleIndex);
+    const seg = path && path.segs[segIndex];
+    return !!(seg && (seg.cmd === 'Q' || seg.cmd === 'C'));
+  }
+
+  function toggleEditablePathCurve(d, handleIndex) {
+    const path = parseEditablePath(d);
+    const segIndex = editableSegmentIndex(d, handleIndex);
+    const seg = path && path.segs[segIndex];
+    if (!seg) return { d, handleIndex };
+    const p0 = editableSegStart(path, segIndex);
+    if (seg.cmd === 'Q' || seg.cmd === 'C') {
+      path.segs[segIndex] = { cmd: 'L', x: seg.x, y: seg.y };
+      const next = serializeEditablePath(path);
+      return { d: next, handleIndex: handleIndexForSegEnd(next, segIndex) };
+    }
+    const dx = seg.x - p0.x;
+    const dy = seg.y - p0.y;
+    const len = Math.hypot(dx, dy);
+    const offset = len < 1 ? 16 : Math.min(36, Math.max(8, len * 0.28));
+    const nx = len < 1 ? 0 : -dy / len;
+    const ny = len < 1 ? -1 : dx / len;
+    path.segs[segIndex] = {
+      cmd: 'Q',
+      cx: (p0.x + seg.x) / 2 + nx * offset,
+      cy: (p0.y + seg.y) / 2 + ny * offset,
+      x: seg.x,
+      y: seg.y
+    };
+    const next = serializeEditablePath(path);
+    const control = parsePathHandles(next).handles.findIndex((handle) => handle.role === 'control' && handle.segment === segIndex);
+    return { d: next, handleIndex: control >= 0 ? control : handleIndexForSegEnd(next, segIndex) };
+  }
+
+  function linkEditablePathToHub(d, hub) {
+    const parsed = parseEditablePath(d);
+    if (!parsed || !parsed.segs.length) {
+      return serializeEditablePath({
+        start: { x: hub.x, y: hub.y },
+        segs: [{ cmd: 'L', x: hub.x + 24, y: hub.y + 24 }]
+      });
+    }
+    // Point 1 stays where it is. Point 0 is added at the inverter in front of it.
+    if (Math.hypot(parsed.start.x - hub.x, parsed.start.y - hub.y) <= 8) {
+      return snapEditableStartToHub(d, hub);
+    }
+    const old = parsed.start;
+    parsed.start = { x: hub.x, y: hub.y };
+    parsed.segs.unshift({ cmd: 'L', x: old.x, y: old.y });
+    return serializeEditablePath(parsed);
+  }
+
+  function unlinkEditablePathFromHub(d, hub) {
+    const path = parseEditablePath(d);
+    if (!path || path.segs.length < 2) return d;
+    if (hub && Math.hypot(path.start.x - hub.x, path.start.y - hub.y) > 8) return d;
+    // Drop point 0. The line then starts at point 1, which keeps its place and number.
+    const first = path.segs.shift();
+    path.start = { x: first.x, y: first.y };
+    return serializeEditablePath(path);
+  }
 
   const FLOW_COMPONENT_BINDINGS = Object.freeze({
     'solar-label': Object.freeze({ id: 'flow-solar-label', attrs: Object.freeze(['x', 'y']) }),
@@ -3491,6 +3958,19 @@
       return last;
     }
 
+    _wireDrawnFromHub(id, d) {
+      const cfg = this._config || {};
+      const sceneKey = sceneProfileKey(this._layoutHref || cfg.background);
+      const hub = resolveNodeOrigin(cfg, 'inverter', sceneKey);
+      const device = resolveNodeOrigin(cfg, WIRING_PATH_DEVICE[id], sceneKey);
+      const deviceFirst = resolveSceneStyle(cfg) !== 'photoreal' && HUB_FIRST_PATH_IDS.has(id);
+      // The resolved profile is already hub-first. If the drawn wire still
+      // starts at the device, the trail direction has to be flipped.
+      const start = parseEditablePath(d);
+      if (!start || !start.segs.length) return true;
+      return wireStartsAtHub(d, hub, device, deviceFirst);
+    }
+
     _activatePath(id, cls, watt, minW = FLOW_MIN_W, reverse = false) {
       const key = id + '|' + cls;
       if (watt <= 0) {
@@ -3508,12 +3988,17 @@
       }
       const el = this._query(`#${id}`);
       if (!el) return;
+      let reverseFlow = !!reverse;
+      if (usesHubWiring(this._config) && WIRING_PATH_DEVICE[id]) {
+        const drawn = typeof el.getAttribute === 'function' ? el.getAttribute('d') : '';
+        if (drawn && !this._wireDrawnFromHub(id, drawn)) reverseFlow = !reverseFlow;
+      }
       el.classList.add('active', cls);
-      el.classList.toggle('flow-reverse', !!reverse);
+      el.classList.toggle('flow-reverse', reverseFlow);
       const trail = this._query(`[data-flow-path="${id}"]`);
       if (trail) {
         trail.classList.add('active', cls);
-        trail.classList.toggle('flow-reverse', !!reverse);
+        trail.classList.toggle('flow-reverse', reverseFlow);
       }
       this._pathLastActive[key] = true;
     }
@@ -4811,7 +5296,7 @@
                 ${(resolveSceneStyle(cfg) === 'classic' || cfg.entities.heat_pump_power)
                   ? flowPathMarkup('line-heat-pump', pathD('line-heat-pump', 'line_heat_pump'))
                   : ''}
-                ${resolveSceneStyle(cfg) === 'classic' ? `
+                ${resolveSceneStyle(cfg) === 'classic' && !usesHubWiring(cfg) ? `
                 ${flowPathMarkup('line-solar-grid', pathD('line-solar-grid', 'line_solar_grid'))}
                 ${flowPathMarkup('line-solar-battery', pathD('line-solar-battery', 'line_solar_battery'))}
                 ${flowPathMarkup('line-grid-battery', pathD('line-grid-battery', 'line_grid_battery'))}
@@ -5365,6 +5850,7 @@
       // Paths and text follow the dual scene when EV 2 keeps its position, so a
       // custom ev2_only image drawn from the dual scene lines up.
       const layoutHref = ev2KeepPosition ? this._resolveBackground(evSceneActive, true, false) : sceneHref;
+      this._layoutHref = layoutHref;
       this._setBackground(sceneHref);
       this._applyBackgroundFit();
       this._applySceneNodeOrigins(layoutHref);
@@ -5513,7 +5999,7 @@
       }
 
       const homeTotal = solarToLoad + battToLoad + gridToLoadVisual;
-      if (resolveSceneStyle(this._config) === 'classic') {
+      if (resolveSceneStyle(this._config) === 'classic' && !usesHubWiring(this._config)) {
         // Existing cards keep the v0.3.32 routes: separate solar, battery and
         // grid legs, with the trail carrying the colour.
         this._activatePath('line-solar-load', 'flow-solar', solarToLoad, solarMin);
@@ -5532,7 +6018,9 @@
         this._activatePath('line-grid-battery', 'flow-broken', gridToBattery, batteryMin);
         this._activatePath('line-solar-grid', 'flow-solar', solarExport, Math.max(1, gridMin));
       } else {
-        // Photoreal example: one cable per device, flow reverses on that wire.
+        // One cable per device. Wires are drawn inverter → device, so a reverse
+        // trail travels onto the inverter and a forward trail leaves it.
+        const classicColours = resolveSceneStyle(this._config) === 'classic';
         const battLoadThreshold = Math.max(1, Math.min(gridMin, batteryMin));
         const solarOntoBoard = solarToLoad + solarToFlex + solarToBattery + solarExport;
         this._activatePath('line-solar-load', 'flow-solar', solarOntoBoard, solarMin, true);
@@ -5547,12 +6035,16 @@
 
         const gridExportTotal = solarExport + batteryToGrid;
         if (gridExportTotal >= Math.max(1, gridMin) && gridImportVisual < gridMin) {
-          this._activatePath('line-grid-load', 'flow-grid', gridExportTotal, Math.max(1, gridMin), false);
+          const exportCls = classicColours && batteryToGrid >= solarExport ? 'flow-green' : (classicColours ? 'flow-solar' : 'flow-grid');
+          this._activatePath('line-grid-load', exportCls, gridExportTotal, Math.max(1, gridMin), false);
         } else {
-          this._activatePath('line-grid-load', 'flow-grid', gridImportVisual, gridMin, true);
+          this._activatePath('line-grid-load', classicColours ? 'flow-broken' : 'flow-grid', gridImportVisual, gridMin, true);
         }
 
-        this._activatePath('line-junction-home-load', 'flow-home', homeTotal, homeMin);
+        const homeCls = classicColours
+          ? this._dominantFlowClass('home', solarToLoad, battToLoad, gridToLoadVisual, 'flow-solar')
+          : 'flow-home';
+        this._activatePath('line-junction-home-load', homeCls, homeTotal, homeMin);
       }
 
       // Split the combined flexDraw pool back out between EV and heat pump,
@@ -5643,6 +6135,7 @@
       this._editorVisiblePaths = new Set(this._positionWiringPathIds());
       this._selectedPathId = '';
       this._selectedPathPoint = null;
+      this._selectedPathSegment = null;
       this._showAllPaths = true;
     }
 
@@ -5851,7 +6344,7 @@
     _update(path, value) {
       this._applyEditorValue(path, value);
       this._emitConfig();
-      if (path === 'language') this._render();
+      if (path === 'language' || path === 'layout_extras' || path === 'scene_matte_color') this._render();
     }
 
     _queueEditorUpdate(path, value) {
@@ -6288,7 +6781,10 @@
       const guideR = this._editorHandleSize(6.5);
       const gripR = this._editorHandleSize(7);
       const fontPx = this._editorHandleSize(9);
-      svg.querySelectorAll('.position-path-handle').forEach((el) => el.setAttribute('r', String(pathR)));
+      const bendR = this._editorHandleSize(4.5);
+      svg.querySelectorAll('.position-path-handle').forEach((el) => {
+        el.setAttribute('r', String(el.classList?.contains?.('position-path-control') ? bendR : pathR));
+      });
       svg.querySelectorAll('.position-path-handle-hit').forEach((el) => el.setAttribute('r', String(pathHit)));
       svg.querySelectorAll('.position-node-handle:not(.position-inverter-handle)').forEach((el) => el.setAttribute('r', String(nodeR)));
       svg.querySelectorAll('.position-inverter-handle').forEach((el) => el.setAttribute('r', String(invR)));
@@ -6376,8 +6872,9 @@
         if (pathId === 'line-wallbox-ev2' && !this._hasEv2Configured()) return false;
         return true;
       });
-      // The original house still draws the separate solar, battery and grid legs.
-      if (resolveSceneStyle(this._config) === 'classic') {
+      // The original house still draws the separate solar, battery and grid legs
+      // until the inverter hub is in use.
+      if (resolveSceneStyle(this._config) === 'classic' && !usesHubWiring(this._config)) {
         ids.push('line-solar-grid', 'line-solar-battery', 'line-grid-battery');
       }
       return ids;
@@ -6391,9 +6888,13 @@
       return !!links[pathId];
     }
 
-    _wirePointDisplayIndex(pathId, handleIndex) {
-      // Hub-linked: 0,1,2… (0 = inverter). Free wire: 1,2,3… (no point 0).
-      return this._wireHubLinked(pathId) ? handleIndex : handleIndex + 1;
+    _wirePointDisplayIndex(pathId, onWireIndex) {
+      // Started lines number the inverter as 0, then 1, 2, 3. Otherwise the first point is 1.
+      return this._wireHubLinked(pathId) ? onWireIndex : onWireIndex + 1;
+    }
+
+    _pathPointIsHubStart(pathId, handle) {
+      return this._wireHubLinked(pathId) && handle && handle.role !== 'control' && handle.segment < 0;
     }
 
     _setWireHubLinked(sceneKey, pathId, linked) {
@@ -6403,21 +6904,13 @@
         [pathId]: !!linked
       };
       this._applyEditorValue('wire_hub_links', nextLinks);
-      const points = this._pathPointsForEdit(sceneKey, pathId);
+      const d = this._pathDForEdit(sceneKey, pathId);
       const hub = resolveNodeOrigin(this._config, 'inverter', sceneKey);
       if (linked) {
-        if (!points.length) {
-          points.push({ x: hub.x, y: hub.y }, { x: hub.x + 24, y: hub.y + 24 });
-        } else if (Math.hypot(points[0].x - hub.x, points[0].y - hub.y) > 8) {
-          points.unshift({ x: hub.x, y: hub.y });
-        } else {
-          points[0] = { x: hub.x, y: hub.y };
-        }
-        this._queueScenePathD(sceneKey, pathId, rebuildPolylineD(points));
-      } else if (points.length >= 3) {
-        // Drop point 0 (hub) so the free wire starts at what was point 1.
-        points.shift();
-        this._queueScenePathD(sceneKey, pathId, rebuildPolylineD(points));
+        this._queueSceneNodeOrigin(sceneKey, 'inverter', hub.x, hub.y);
+        this._queueScenePathD(sceneKey, pathId, linkEditablePathToHub(d, hub));
+      } else {
+        this._queueScenePathD(sceneKey, pathId, unlinkEditablePathFromHub(d, hub));
       }
       this._emitConfig();
       this._render();
@@ -6471,23 +6964,66 @@
         if (!d) return '';
         const { handles } = parsePathHandles(d);
         const pathR = this._editorHandleSize(7);
+        const bendR = this._editorHandleSize(4.5);
         const pathHit = this._editorHandleSize(12);
         const fontPx = this._editorHandleSize(9);
-        return handles.map((handle, index) => {
+        const guides = this._pathBendGuides(pathId, handles);
+        const path = parseEditablePath(d);
+        const sections = path ? path.segs.map((_, segIndex) => {
+          const selected = this._selectedPathId === pathId && this._selectedPathSegment === segIndex;
+          const segD = editableSegmentPath(d, segIndex);
+          return `<path class="position-path-section${selected ? ' is-selected-section' : ''}" data-select-path-section="${this._escapeHtml(pathId)}" data-select-path-segment="${segIndex}" data-position-scene-key="${scene}" d="${this._escapeHtml(segD)}"></path>`;
+        }).join('') : '';
+        let onWire = -1;
+        const marks = handles.map((handle, index) => {
+          const bend = handle.role === 'control';
+          if (!bend) onWire += 1;
           const selected = this._selectedPathId === pathId && this._selectedPathPoint === index;
+          const label = bend ? '' : this._wirePointDisplayIndex(pathId, onWire);
           return `
           <g
-            class="position-path-handle-group${selected ? ' is-selected-point' : ''}"
+            class="position-path-handle-group${bend ? ' is-bend' : ''}${selected ? ' is-selected-point' : ''}"
             data-drag-kind="path"
             data-position-scene-key="${scene}"
             data-position-path-id="${this._escapeHtml(pathId)}"
-            data-position-path-point="${index}">
+            data-position-path-point="${index}"
+            data-path-role="${bend ? 'control' : 'point'}">
             <circle class="position-path-handle-hit" cx="${handle.x}" cy="${handle.y}" r="${pathHit}"></circle>
-            <circle class="position-path-handle" cx="${handle.x}" cy="${handle.y}" r="${pathR}"></circle>
-            <text class="position-path-point-index" x="${handle.x}" y="${handle.y + fontPx * 0.45}" font-size="${fontPx}">${this._wirePointDisplayIndex(pathId, index)}</text>
+            <circle class="position-path-select-ring" cx="${handle.x}" cy="${handle.y}" r="${(bend ? bendR : pathR) + 5}"></circle>
+            <circle class="position-path-handle${bend ? ' position-path-control' : ''}" cx="${handle.x}" cy="${handle.y}" r="${bend ? bendR : pathR}"></circle>
+            ${bend ? '' : `<text class="position-path-point-index" x="${handle.x}" y="${handle.y + fontPx * 0.45}" font-size="${fontPx}">${label}</text>`}
           </g>`;
         }).join('');
+        return sections + guides + marks;
       }).join('');
+    }
+
+    _pathBendGuides(pathId, handles) {
+      const guides = [];
+      handles.forEach((handle, index) => {
+        if (handle.role !== 'control') return;
+        let before = index - 1;
+        while (before >= 0 && handles[before].role === 'control') before -= 1;
+        let after = index + 1;
+        while (after < handles.length && handles[after].role === 'control') after += 1;
+        const a = handles[before];
+        const b = handles[after];
+        if (!a || !b) return;
+        guides.push(`<polyline class="position-path-bend-guide" data-bend-guide="${this._escapeHtml(pathId)}:${index}" points="${a.x},${a.y} ${handle.x},${handle.y} ${b.x},${b.y}"></polyline>`);
+      });
+      return guides.join('');
+    }
+
+    _pathPointLabel(sceneKey, pathId, handleIndex) {
+      const profile = this._positionPathProfile(sceneKey);
+      const d = profile[pathId] || DEFAULT_CONFIG.paths[FLOW_PATH_KEYS[pathId]] || '';
+      const { handles } = parsePathHandles(d);
+      const handle = handles[handleIndex];
+      if (!handle) return '';
+      if (this._pathPointIsHubStart(pathId, handle)) return ' · pt 0';
+      if (handle.role === 'control') return ' · bend';
+      const onWire = handles.slice(0, handleIndex).filter((item) => item.role !== 'control').length;
+      return ` · pt ${this._wirePointDisplayIndex(pathId, onWire)}`;
     }
 
     _positionAxisInput(sceneKey, componentKey, attr, axis) {
@@ -6537,7 +7073,6 @@
       const layers = this._editorLayers;
       const pathRows = this._positionWiringPathIds().map((pathId) => {
         const checked = this._editorPathVisible(pathId) ? ' checked' : '';
-        const hubLinked = this._wireHubLinked(pathId) ? ' checked' : '';
         const selected = this._selectedPathId === pathId ? ' is-active' : '';
         const colour = PREVIEW_FLOW_COLOURS[pathId] || 'flow-home';
         const label = FLOW_PATH_LABELS[pathId] || pathId;
@@ -6546,45 +7081,72 @@
         const count = d ? parsePathHandles(d).handles.length : 0;
         return `
           <div class="position-legend-path${selected}" title="${count} points">
-            <label class="position-legend-path-show">
-              <input type="checkbox" data-path-layer="${this._escapeHtml(pathId)}"${checked}>
+            <div class="position-legend-path-show">
+              <input type="checkbox" data-path-layer="${this._escapeHtml(pathId)}"${checked} aria-label="Show ${this._escapeHtml(label)}">
               <span class="position-legend-swatch ${colour}"></span>
-              <span class="position-legend-label">${this._escapeHtml(label)}</span>
-            </label>
-            <label class="position-legend-hub" title="Lock first point to the inverter hub">
-              <input type="checkbox" data-path-hub="${this._escapeHtml(pathId)}"${hubLinked}>
-            </label>
+              <button type="button" class="position-legend-label" data-select-legend-path="${this._escapeHtml(pathId)}">${this._escapeHtml(label)}</button>
+            </div>
             <button type="button" class="position-legend-focus" data-focus-path="${this._escapeHtml(pathId)}" title="Show only this wire">Only</button>
           </div>`;
       }).join('');
+      const selectedPathId = this._selectedPathId && this._positionWiringPathIds().includes(this._selectedPathId)
+        ? this._selectedPathId
+        : '';
+      const selectedPathLabel = selectedPathId ? (FLOW_PATH_LABELS[selectedPathId] || selectedPathId) : '';
+      const selectedPathColour = selectedPathId ? (PREVIEW_FLOW_COLOURS[selectedPathId] || 'flow-home') : '';
+      const selectedHubLinked = selectedPathId && this._wireHubLinked(selectedPathId) ? ' checked' : '';
       const canEditPoints = !!this._selectedPathId && this._editorPathVisible(this._selectedPathId);
       const pointLabel = (this._selectedPathPoint == null || !this._selectedPathId)
         ? ''
-        : ` · pt ${this._wirePointDisplayIndex(this._selectedPathId, this._selectedPathPoint)}`;
+        : this._pathPointLabel(sceneKey, this._selectedPathId, this._selectedPathPoint);
+      const selectedD = canEditPoints
+        ? (this._positionPathProfile(sceneKey)[this._selectedPathId] || DEFAULT_CONFIG.paths[FLOW_PATH_KEYS[this._selectedPathId]] || '')
+        : '';
+      const selectedSeg = this._selectedPathSegment != null
+        ? this._selectedPathSegment
+        : editableSegmentIndex(selectedD, this._selectedPathPoint);
+      const selectedCurve = !!selectedD && !!parseEditablePath(selectedD)?.segs[selectedSeg]
+        && ['Q', 'C'].includes(parseEditablePath(selectedD).segs[selectedSeg].cmd);
       return `
         <div class="position-legend">
-          <div class="position-legend-section position-legend-layers">
-            <label class="position-legend-item" title="Inverter node"><input type="checkbox" data-layer-toggle="nodes"${layers.nodes ? ' checked' : ''}><span class="position-legend-swatch swatch-node"></span>Node</label>
-            <label class="position-legend-item" title="Name and kW labels"><input type="checkbox" data-layer-toggle="labels"${layers.labels ? ' checked' : ''}><span class="position-legend-swatch swatch-label"></span>Labels</label>
-            <label class="position-legend-item" title="Guide lines"><input type="checkbox" data-layer-toggle="guides"${layers.guides ? ' checked' : ''}><span class="position-legend-swatch swatch-guide"></span>Guides</label>
+          <div class="position-legend-section">
+            <div class="position-legend-subtitle">Show while editing</div>
+            <div class="position-legend-layers">
+              <label class="position-legend-item" title="Inverter node"><input type="checkbox" data-layer-toggle="nodes"${layers.nodes ? ' checked' : ''}><span class="position-legend-swatch swatch-node"></span>Inverter</label>
+              <label class="position-legend-item" title="Name and kW labels"><input type="checkbox" data-layer-toggle="labels"${layers.labels ? ' checked' : ''}><span class="position-legend-swatch swatch-label"></span>Labels</label>
+              <label class="position-legend-item" title="Guide lines"><input type="checkbox" data-layer-toggle="guides"${layers.guides ? ' checked' : ''}><span class="position-legend-swatch swatch-guide"></span>Guides</label>
+            </div>
           </div>
           <div class="position-legend-section">
             <div class="position-legend-wire-head">
               <span class="position-legend-subtitle">Wires</span>
-              <span class="position-legend-hub-col" title="Tick to lock the first point on the inverter">Hub</span>
               <span class="position-legend-actions">
-                <button type="button" data-paths-none>None</button>
-                <button type="button" data-paths-all>All</button>
+                <button type="button" data-paths-all>Show All</button>
+                <button type="button" data-paths-none>Show None</button>
               </span>
             </div>
             ${pathRows}
           </div>
+          <div class="position-legend-section">
+            <div class="position-legend-subtitle">Selected wire</div>
+            ${selectedPathId ? `
+            <div class="position-legend-selected">
+              <span class="position-legend-swatch ${selectedPathColour}"></span>
+              <span class="position-legend-label">${this._escapeHtml(selectedPathLabel)}</span>
+            </div>
+            <label class="position-legend-item" title="Start line from the inverter">
+              <input type="checkbox" data-path-hub="${this._escapeHtml(selectedPathId)}"${selectedHubLinked}>
+              Start at inverter
+            </label>` : `<div class="position-point-hint">Select a wire to set Start at inverter.</div>`}
+          </div>
           <div class="position-legend-section position-point-tools">
             <div class="position-legend-subtitle">Points${this._escapeHtml(pointLabel)}</div>
             <div class="position-legend-actions">
-              <button type="button" data-add-path-point ${canEditPoints ? '' : 'disabled'}>Add</button>
-              <button type="button" data-remove-path-point ${canEditPoints && this._selectedPathPoint != null ? '' : 'disabled'}>Remove</button>
+              <button type="button" data-add-path-point ${canEditPoints ? '' : 'disabled'} title="Add a point on this wire and keep any curves">Add</button>
+              <button type="button" data-remove-path-point ${canEditPoints && this._selectedPathPoint != null ? '' : 'disabled'} title="Remove the selected point. Removing a bend handle straightens that segment.">Remove</button>
+              <button type="button" data-toggle-path-curve ${canEditPoints ? '' : 'disabled'} title="${selectedCurve ? 'Make this segment straight' : 'Bend this segment into a curve'}">${selectedCurve ? 'Straighten' : 'Curve'}</button>
             </div>
+            <div class="position-point-hint">The selected point has a yellow ring. Click a section of the wire to curve or straighten that section. Start at inverter adds point 0 without renumbering points 1, 2, 3.</div>
           </div>
           <div class="position-legend-section">
             <button type="button" class="position-save-layout" data-save-layout>Apply layout</button>
@@ -6709,17 +7271,20 @@
           .position-legend-item { display: flex; align-items: center; gap: 6px; font-size: 12px; }
           .position-legend input[type="checkbox"] { width: 15px; height: 15px; padding: 0; margin: 0; }
           .position-legend-wire-head {
-            display: grid; grid-template-columns: 1fr 36px auto; align-items: center; gap: 6px;
+            display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px;
           }
-          .position-legend-hub-col { font-size: 10px; text-transform: uppercase; opacity: 0.7; text-align: center; }
+          .position-legend-wire-head .position-legend-subtitle { margin: 0; }
           .position-legend-path {
-            display: grid; grid-template-columns: minmax(0, 1fr) 36px auto;
+            display: grid; grid-template-columns: minmax(0, 1fr) auto;
             gap: 6px; align-items: center; padding: 2px 0; font-size: 12px;
           }
           .position-legend-path.is-active { background: rgba(56,189,248,0.14); border-radius: 6px; }
           .position-legend-path-show { display: flex; align-items: center; gap: 6px; min-width: 0; }
-          .position-legend-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-          .position-legend-hub { display: flex; justify-content: center; }
+          .position-legend button.position-legend-label {
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            border: 0; background: transparent; color: inherit; padding: 0; text-align: left; cursor: pointer; font: inherit;
+          }
+          .position-legend-selected { display: flex; align-items: center; gap: 6px; font-size: 12px; }
           .position-legend-swatch { width: 10px; height: 10px; border-radius: 999px; display: inline-block; }
           .position-legend-swatch.swatch-node { background: #facc15; }
           .position-legend-swatch.swatch-label { background: #22c55e; }
@@ -6764,6 +7329,13 @@
           .position-preview-flow.flow-amber { stroke: var(--wire-heat); }
           .position-node-handle { fill: #facc15; stroke: #0f172a; stroke-width: 2; }
           .position-path-handle { fill: #f87171; stroke: #0f172a; stroke-width: 2; }
+          .position-path-handle.position-path-control { fill: #38bdf8; stroke: #0f172a; stroke-width: 1.5; }
+          .position-path-handle-group.is-selected-point .position-path-control { fill: #fff; stroke: #0ea5e9; }
+          .position-path-select-ring { fill: none; stroke: transparent; stroke-width: 3; pointer-events: none; }
+          .position-path-handle-group.is-selected-point .position-path-select-ring { stroke: #facc15; }
+          .position-path-section { fill: none; stroke: rgba(255,255,255,0.01); stroke-width: 14; cursor: pointer; }
+          .position-path-section.is-selected-section { stroke: rgba(250,204,21,0.95); stroke-width: 5; }
+          .position-path-bend-guide { fill: none; stroke: rgba(125,211,252,0.8); stroke-width: 1.2; stroke-dasharray: 3 3; pointer-events: none; }
           .position-preview-guide {
             stroke: #7dd3fc;
             stroke-width: 2;
@@ -6848,6 +7420,19 @@
         });
       });
 
+      this.shadowRoot.querySelectorAll('[data-select-legend-path]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const pathId = button.dataset.selectLegendPath;
+          if (!pathId) return;
+          this._ensureEditorLayerState();
+          this._editorVisiblePaths.add(pathId);
+          this._selectedPathId = pathId;
+          this._selectedPathPoint = null;
+          this._selectedPathSegment = null;
+          this._render();
+        });
+      });
+
       this.shadowRoot.querySelectorAll('input[data-path-hub]').forEach((input) => {
         input.addEventListener('change', () => {
           const pathId = input.dataset.pathHub;
@@ -6864,6 +7449,7 @@
           this._editorVisiblePaths = new Set([pathId]);
           this._selectedPathId = pathId;
           this._selectedPathPoint = null;
+          this._selectedPathSegment = null;
           this._editorLayers = { nodes: true, labels: false, guides: false };
           const points = this._pathPointsForEdit(this._selectedPositionScene(), pathId);
           if (points.length) {
@@ -6891,6 +7477,7 @@
           this._editorVisiblePaths = new Set();
           this._selectedPathId = '';
           this._selectedPathPoint = null;
+          this._selectedPathSegment = null;
           this._render();
         });
       });
@@ -6906,6 +7493,12 @@
       this.shadowRoot.querySelectorAll('button[data-add-path-point]').forEach((button) => {
         button.addEventListener('click', () => {
           this._addPathPoint(this._selectedPositionScene());
+        });
+      });
+
+      this.shadowRoot.querySelectorAll('button[data-toggle-path-curve]').forEach((button) => {
+        button.addEventListener('click', () => {
+          this._togglePathCurve(this._selectedPositionScene());
         });
       });
 
@@ -7133,25 +7726,50 @@
       };
     }
 
-    // Inverter owns point 0 only on hub-linked wires.
+    // Inverter owns the endpoint that belongs to the inverter on hub-linked wires.
+    _pathHubEndIndex(sceneKey, pathId) {
+      const d = this._pathDForEdit(sceneKey, pathId);
+      if (!d) return 0;
+      const handles = parsePathHandles(d).handles;
+      if (handles.length < 2) return 0;
+      const hub = resolveNodeOrigin(this._config, 'inverter', sceneKey);
+      const deviceKey = WIRING_PATH_DEVICE[pathId];
+      const device = deviceKey ? resolveNodeOrigin(this._config, deviceKey, sceneKey) : hub;
+      const deviceFirst = resolveSceneStyle(this._config) !== 'photoreal' && HUB_FIRST_PATH_IDS.has(pathId) && !usesHubWiring(this._config);
+      if (wireStartsAtHub(d, hub, device, deviceFirst)) return 0;
+      for (let i = handles.length - 1; i >= 0; i -= 1) {
+        if (handles[i].role !== 'control') return i;
+      }
+      return handles.length - 1;
+    }
+
     _pathHubEndAttachments(sceneKey) {
       return WIRING_PATH_IDS
         .filter((pathId) => this._wireHubLinked(pathId))
-        .map((pathId) => this._pathAttachmentForIndexes(sceneKey, pathId, [0]))
+        .map((pathId) => this._pathAttachmentForIndexes(sceneKey, pathId, [this._pathHubEndIndex(sceneKey, pathId)]))
         .filter(Boolean);
     }
 
-    // Device nodes own the last point on their wire.
+    // Device nodes own the endpoint that belongs to the device.
     _pathDeviceEndAttachments(sceneKey, nodeKey) {
       const attached = [];
       Object.entries(WIRING_PATH_DEVICE).forEach(([pathId, deviceKey]) => {
         if (deviceKey !== nodeKey) return;
-        const profile = this._positionPathProfile(sceneKey);
-        const configKey = FLOW_PATH_KEYS[pathId];
-        const d = profile[pathId] || DEFAULT_CONFIG.paths[configKey] || '';
-        const count = d ? parsePathHandles(d).handles.length : 0;
-        if (count < 1) return;
-        const item = this._pathAttachmentForIndexes(sceneKey, pathId, [count - 1]);
+        const d = this._pathDForEdit(sceneKey, pathId);
+        const handles = d ? parsePathHandles(d).handles : [];
+        if (handles.length < 1) return;
+        const hubIndex = this._pathHubEndIndex(sceneKey, pathId);
+        let deviceIndex = handles.length - 1;
+        if (hubIndex !== 0) deviceIndex = 0;
+        else {
+          for (let i = handles.length - 1; i >= 0; i -= 1) {
+            if (handles[i].role !== 'control') {
+              deviceIndex = i;
+              break;
+            }
+          }
+        }
+        const item = this._pathAttachmentForIndexes(sceneKey, pathId, [deviceIndex]);
         if (item) attached.push(item);
       });
       return attached;
@@ -7322,6 +7940,19 @@
     _beginPositionDrag(event) {
       const svg = event.target.closest?.('svg[data-position-preview-svg]');
       if (!svg) return;
+      const section = event.target.closest?.('[data-select-path-section]');
+      if (section) {
+        event.preventDefault();
+        const pathId = section.dataset.selectPathSection;
+        const segIndex = Number(section.dataset.selectPathSegment);
+        const sceneKey = section.dataset.positionSceneKey || this._selectedPositionScene();
+        const d = this._pathDForEdit(sceneKey, pathId);
+        this._selectedPathId = pathId;
+        this._selectedPathSegment = segIndex;
+        this._selectedPathPoint = handleIndexForSegEnd(d, segIndex);
+        this._render();
+        return;
+      }
       const handle = event.target.closest?.('[data-drag-kind]');
       // Empty-space drag pans the camera (handles still take priority).
       if (!handle) {
@@ -7392,6 +8023,13 @@
         if (!point) return;
         this._selectedPathId = pathId;
         this._selectedPathPoint = pointIndex;
+        this._selectedPathSegment = editableSegmentIndex(d, pointIndex);
+        this._syncPathSelectionDom();
+        // Point 0 stays on the inverter. Select it, but do not drag it away.
+        if (this._pathPointIsHubStart(pathId, point)) {
+          this._render();
+          return;
+        }
         drag.pathId = pathId;
         drag.pointIndex = pointIndex;
         drag.pathTokens = parsed.tokens;
@@ -7406,25 +8044,25 @@
       svg.classList.add('is-dragging');
     }
 
-    _pathPointsForEdit(sceneKey, pathId) {
+    _pathDForEdit(sceneKey, pathId) {
       const profile = this._positionPathProfile(sceneKey);
       const configKey = FLOW_PATH_KEYS[pathId];
-      const d = profile[pathId] || DEFAULT_CONFIG.paths[configKey] || '';
-      return parsePathHandles(d).handles.map((handle) => ({ x: handle.x, y: handle.y }));
+      return profile[pathId] || DEFAULT_CONFIG.paths[configKey] || '';
+    }
+
+    _pathPointsForEdit(sceneKey, pathId) {
+      return parsePathHandles(this._pathDForEdit(sceneKey, pathId)).handles.map((handle) => ({ x: handle.x, y: handle.y }));
     }
 
     _addPathPoint(sceneKey) {
       const pathId = this._selectedPathId;
       if (!pathId) return;
-      const points = this._pathPointsForEdit(sceneKey, pathId);
-      if (points.length < 1) return;
-      const index = (this._selectedPathPoint == null) ? points.length - 1 : this._selectedPathPoint;
-      const a = points[index];
-      const b = points[index + 1] || { x: a.x + 24, y: a.y + 24 };
-      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      points.splice(index + 1, 0, mid);
-      this._queueScenePathD(sceneKey, pathId, rebuildPolylineD(points));
-      this._selectedPathPoint = index + 1;
+      const d = this._pathDForEdit(sceneKey, pathId);
+      if (!d) return;
+      const next = insertEditablePathPoint(d, this._selectedPathPoint);
+      this._queueScenePathD(sceneKey, pathId, next.d);
+      this._selectedPathPoint = next.handleIndex;
+      this._selectedPathSegment = editableSegmentIndex(next.d, next.handleIndex);
       this._editorVisiblePaths.add(pathId);
       this._render();
     }
@@ -7432,15 +8070,48 @@
     _removePathPoint(sceneKey) {
       const pathId = this._selectedPathId;
       if (!pathId || this._selectedPathPoint == null) return;
-      const points = this._pathPointsForEdit(sceneKey, pathId);
-      if (points.length <= 2) return;
+      const d = this._pathDForEdit(sceneKey, pathId);
       const index = this._selectedPathPoint;
+      const handle = parsePathHandles(d).handles[index];
       // Keep point 0 while hub-linked — untick “hub” to detach from the inverter.
-      if (this._wireHubLinked(pathId) && index === 0) return;
-      points.splice(index, 1);
-      this._queueScenePathD(sceneKey, pathId, rebuildPolylineD(points));
-      this._selectedPathPoint = Math.max(0, Math.min(index, points.length - 1));
+      if (this._wireHubLinked(pathId) && index === 0 && handle?.role !== 'control') return;
+      const next = removeEditablePathPoint(d, index);
+      if (next.d === d) return;
+      this._queueScenePathD(sceneKey, pathId, next.d);
+      this._selectedPathPoint = next.handleIndex;
+      this._selectedPathSegment = editableSegmentIndex(next.d, next.handleIndex);
       this._render();
+    }
+
+    _togglePathCurve(sceneKey) {
+      const pathId = this._selectedPathId;
+      if (!pathId) return;
+      const d = this._pathDForEdit(sceneKey, pathId);
+      if (!d) return;
+      const handleIndex = this._selectedPathSegment != null
+        ? handleIndexForSegEnd(d, this._selectedPathSegment)
+        : this._selectedPathPoint;
+      const next = toggleEditablePathCurve(d, handleIndex);
+      this._queueScenePathD(sceneKey, pathId, next.d);
+      this._selectedPathPoint = next.handleIndex;
+      this._selectedPathSegment = editableSegmentIndex(next.d, next.handleIndex);
+      this._editorVisiblePaths.add(pathId);
+      this._render();
+    }
+
+    _syncPathSelectionDom() {
+      const root = this._posRoot();
+      if (!root) return;
+      root.querySelectorAll('.position-path-handle-group').forEach((group) => {
+        const on = group.dataset.positionPathId === this._selectedPathId
+          && Number(group.dataset.positionPathPoint) === this._selectedPathPoint;
+        group.classList.toggle('is-selected-point', on);
+      });
+      root.querySelectorAll('[data-select-path-section]').forEach((section) => {
+        const on = section.dataset.selectPathSection === this._selectedPathId
+          && Number(section.dataset.selectPathSegment) === this._selectedPathSegment;
+        section.classList.toggle('is-selected-section', on);
+      });
     }
 
     _queueSceneNodeOrigin(sceneKey, nodeKey, x, y) {
@@ -7503,6 +8174,23 @@
           circle.setAttribute('cx', String(Number(handle.x.toFixed(2))));
           circle.setAttribute('cy', String(Number(handle.y.toFixed(2))));
         });
+        group.querySelectorAll('.position-path-point-index').forEach((label) => {
+          label.setAttribute('x', String(Number(handle.x.toFixed(2))));
+          label.setAttribute('y', String(Number((handle.y + this._editorHandleSize(9) * 0.45).toFixed(2))));
+        });
+      });
+      svg.querySelectorAll(`[data-bend-guide^="${pathId}:"]`).forEach((guide) => {
+        const index = Number(String(guide.getAttribute('data-bend-guide') || '').split(':').pop());
+        const handle = handles[index];
+        if (!handle) return;
+        let before = index - 1;
+        while (before >= 0 && handles[before].role === 'control') before -= 1;
+        let after = index + 1;
+        while (after < handles.length && handles[after].role === 'control') after += 1;
+        const a = handles[before];
+        const b = handles[after];
+        if (!a || !b) return;
+        guide.setAttribute('points', `${a.x},${a.y} ${handle.x},${handle.y} ${b.x},${b.y}`);
       });
     }
 
@@ -7586,6 +8274,7 @@
         this._queueScenePathD(sceneKey, this._positionDrag.pathId, nextD);
         const pathEl = svg.querySelector(`[data-preview-path="${this._positionDrag.pathId}"]`);
         if (pathEl) pathEl.setAttribute('d', nextD);
+        this._syncPathHandleDom(svg, this._positionDrag.pathId, this._positionDrag.pathHandles);
         this._positionDrag.handle.querySelectorAll?.('circle')?.forEach((circle) => {
           circle.setAttribute('cx', String(Number(nextX.toFixed(2))));
           circle.setAttribute('cy', String(Number(nextY.toFixed(2))));
@@ -7611,11 +8300,13 @@
       const svg = this._posRoot().querySelector('svg[data-position-preview-svg]');
       this._positionDrag.handle?.releasePointerCapture?.(event.pointerId);
       svg?.classList.remove('is-panning');
+      const refreshSelection = this._positionDrag.kind === 'path';
       this._positionDrag = null;
       this._editingPath = '';
       svg?.classList.remove('is-dragging');
       this._flushEditorUpdate();
       this._emitConfig();
+      if (refreshSelection) this._render();
     }
 
     _waterTankOverlayIds() {
@@ -7669,7 +8360,7 @@
                 <input type="number" step="0.1" min="1" data-water-tank-field="width" value="${box.width}">
                 <label>Height</label>
                 <input type="number" step="0.1" min="1" data-water-tank-field="height" value="${box.height}">
-                <span class="hint">Moves the shell and fill together. Copy the tank pictures to /local/community/tesla-style-energy-flow/overlays/ and pick your own level sensor. Nothing is created until you change a field.</span>
+                <span class="hint">Pictures go in /local/community/tesla-style-energy-flow/overlays/.</span>
               </div>
             </details>`;
     }
@@ -7779,17 +8470,18 @@
           :host { display: block; ${wireColorVars(this._config)}; }
           .wrap {
             position: relative;
-            padding: 12px;
+            padding: 8px;
             display: grid;
-            gap: 12px;
+            gap: 8px;
           }
+          .hint { font-size: 11px; line-height: 1.3; }
           .hint b { font-weight: 700; }
           .block {
             border: 1px solid rgba(255,255,255,0.08);
-            border-radius: 10px;
-            padding: 10px;
+            border-radius: 8px;
+            padding: 8px;
             display: grid;
-            gap: 8px;
+            gap: 6px;
           }
           h4 {
             margin: 0;
@@ -7798,8 +8490,43 @@
           }
           .grid {
             display: grid;
-            grid-template-columns: 1fr;
-            gap: 6px;
+            grid-template-columns: minmax(108px, 38%) minmax(0, 1fr);
+            gap: 4px 8px;
+            align-items: center;
+          }
+          .grid > .hint,
+          .grid > .note,
+          .grid > .group-label,
+          .grid > .group-divider,
+          .grid > .wire-color-grid,
+          .grid > .check-grid,
+          .grid > .pair-line,
+          .grid > .row,
+          .grid > details,
+          .grid > span {
+            grid-column: 1 / -1;
+          }
+          .pair-line {
+            display: grid;
+            grid-template-columns: auto minmax(56px, 1fr) auto minmax(56px, 1fr);
+            gap: 4px 8px;
+            align-items: center;
+          }
+          .field-with-hint {
+            display: grid;
+            grid-template-columns: 72px minmax(0, 1fr);
+            gap: 8px;
+            align-items: center;
+          }
+          .field-with-hint .hint {
+            font-size: 10px;
+            line-height: 1.2;
+            opacity: 0.75;
+          }
+          .check-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 2px 10px;
           }
           label {
             font-size: 12px;
@@ -7807,8 +8534,8 @@
           }
           input, textarea, select {
             width: 100%;
-            padding: 8px;
-            border-radius: 8px;
+            padding: 5px 7px;
+            border-radius: 6px;
             border: 1px solid rgba(255,255,255,0.14);
             background: rgba(17,24,39,0.55);
             color: var(--primary-text-color);
@@ -7817,8 +8544,31 @@
           }
           .wire-color-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+            grid-template-columns: repeat(3, minmax(0, 1fr));
             gap: 8px;
+          }
+          .matte-row {
+            display: grid;
+            grid-template-columns: 42px auto;
+            gap: 8px;
+            align-items: center;
+          }
+          .matte-row input[type="color"] {
+            width: 42px;
+            height: 28px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            cursor: pointer;
+          }
+          .matte-reset {
+            border: 1px solid rgba(255,255,255,0.16);
+            background: rgba(17,24,39,0.55);
+            color: var(--primary-text-color);
+            border-radius: 6px;
+            padding: 4px 8px;
+            font-size: 12px;
+            cursor: pointer;
           }
           .wire-color-row {
             display: flex;
@@ -8308,9 +9058,13 @@
           }
           .position-path-handle-group.is-selected-point .position-path-handle {
             fill: #fff;
-            stroke: #ef4444;
+            stroke: #facc15;
             stroke-width: 3;
           }
+          .position-path-select-ring { fill: none; stroke: transparent; stroke-width: 3; pointer-events: none; }
+          .position-path-handle-group.is-selected-point .position-path-select-ring { stroke: #facc15; }
+          .position-path-section { fill: none; stroke: rgba(255,255,255,0.01); stroke-width: 14; cursor: pointer; }
+          .position-path-section.is-selected-section { stroke: rgba(250,204,21,0.95); stroke-width: 5; }
           .position-preview-flow-group.is-selected-path .position-preview-flow {
             stroke-width: 3.4;
             opacity: 1;
@@ -8338,6 +9092,29 @@
             stroke: rgba(248,250,252,0.98);
             stroke-width: 2.5;
             filter: drop-shadow(0 0 4px rgba(248,113,113,0.85));
+          }
+          .position-path-handle.position-path-control {
+            fill: rgba(56,189,248,0.95);
+            stroke: rgba(248,250,252,0.98);
+            stroke-width: 2;
+            filter: drop-shadow(0 0 3px rgba(56,189,248,0.85));
+          }
+          .position-path-handle-group.is-selected-point .position-path-control {
+            fill: #fff;
+            stroke: #0ea5e9;
+          }
+          .position-path-bend-guide {
+            fill: none;
+            stroke: rgba(125,211,252,0.75);
+            stroke-width: 1.2;
+            stroke-dasharray: 3 3;
+            pointer-events: none;
+          }
+          .position-point-hint {
+            margin-top: 6px;
+            color: #cbd5e1;
+            font-size: 11px;
+            line-height: 1.3;
           }
           .position-text-grip,
           .position-guide-handle {
@@ -8408,10 +9185,10 @@
           }
           .row {
             display: grid;
-            grid-template-columns: 1fr 42px;
-            gap: 8px;
+            grid-template-columns: 1fr 28px;
+            gap: 6px;
             align-items: center;
-            min-height: 36px;
+            min-height: 24px;
           }
           .row label {
             font-size: 13px;
@@ -8491,7 +9268,7 @@
             user-select: none;
           }
           details.collapsible .grid {
-            margin-top: 8px;
+            margin-top: 4px;
           }
         </style>
         <div class="wrap">
@@ -8504,47 +9281,58 @@
               <input data-path="title" value="${cfg.title || ''}">
               ${this._languageSelectRow()}
               ${this._powerUnitModeRow()}
-              <div class="row">
-                <label>Show header</label>
-                <input type="checkbox" data-path="show_header" ${cfg.show_header !== false ? 'checked' : ''}>
+              <div class="check-grid">
+                <div class="row">
+                  <label>Show header</label>
+                  <input type="checkbox" data-path="show_header" ${cfg.show_header !== false ? 'checked' : ''}>
+                </div>
+                <div class="row">
+                  <label>${this._t('editor.field_show_labels', 'Show labels')}</label>
+                  <input type="checkbox" data-path="show_labels" ${cfg.show_labels ? 'checked' : ''}>
+                </div>
+                <div class="row">
+                  <label>${this._t('editor.field_hide_ev_idle', 'Hide EV when idle')}</label>
+                  <input type="checkbox" data-path="ev_hide_when_idle" ${cfg.ev_hide_when_idle ? 'checked' : ''}>
+                </div>
+                <div class="row">
+                  <label>Show EV battery when away</label>
+                  <input type="checkbox" data-path="ev_show_when_away" ${cfg.ev_show_when_away ? 'checked' : ''}>
+                </div>
+                <div class="row">
+                  <label>${this._t('editor.field_ev2_keep_position', 'Keep EV 2 in its own position when alone')}</label>
+                  <input type="checkbox" data-path="ev2_keep_position" ${cfg.ev2_keep_position ? 'checked' : ''}>
+                </div>
               </div>
-              <div class="row">
-                <label>${this._t('editor.field_show_labels', 'Show labels')}</label>
-                <input type="checkbox" data-path="show_labels" ${cfg.show_labels ? 'checked' : ''}>
+              <div class="pair-line">
+                <label>${this._t('editor.field_scene_scale', 'Scene scale')}</label>
+                <input type="number" step="0.01" data-path="scene_scale" value="${safeNum(cfg.scene_scale, 1)}">
+                <label>Font scale</label>
+                <input type="number" step="0.05" min="0.75" max="1.35" data-path="font_scale" value="${safeNum(cfg.font_scale, 1)}">
               </div>
-              <div class="row">
-                <label>${this._t('editor.field_hide_ev_idle', 'Hide EV when idle')}</label>
-                <input type="checkbox" data-path="ev_hide_when_idle" ${cfg.ev_hide_when_idle ? 'checked' : ''}>
-              </div>
-              <div class="row">
-                <label>Show EV battery when away</label>
-                <input type="checkbox" data-path="ev_show_when_away" ${cfg.ev_show_when_away ? 'checked' : ''}>
-              </div>
-              <div class="row">
-                <label>${this._t('editor.field_ev2_keep_position', 'Keep EV 2 in its own position when alone')}</label>
-                <input type="checkbox" data-path="ev2_keep_position" ${cfg.ev2_keep_position ? 'checked' : ''}>
-              </div>
-              <label>${this._t('editor.field_scene_scale', 'Scene Scale')}</label>
-              <input type="number" step="0.01" data-path="scene_scale" value="${safeNum(cfg.scene_scale, 1)}">
-              <label>Font scale</label>
-              <input type="number" step="0.05" min="0.75" max="1.35" data-path="font_scale" value="${safeNum(cfg.font_scale, 1)}">
               <div class="row">
                 <label>Use the new layout options</label>
                 <input type="checkbox" data-path="layout_extras" ${cfg.layout_extras === true ? 'checked' : ''}>
               </div>
-              <span class="hint">Leave this off to keep an upgraded card on the original house, wires, and 600×460 window. Changing a frame, colour, idle-label, or water-tank control turns it on. Leftover keys from the withdrawn v0.40 card stay ignored until then.</span>
-              <label>Idle label opacity (${Math.round((cfg.layout_extras === true ? clamp(safeNum(cfg.inactive_label_opacity, 0.62), 0.15, 1) : 0.45) * 100)}%)</label>
-              <input type="range" min="0.15" max="1" step="0.01" data-path="inactive_label_opacity" value="${cfg.layout_extras === true ? clamp(safeNum(cfg.inactive_label_opacity, 0.62), 0.15, 1) : 0.45}">
-              <span class="hint">Leave the slider alone to keep the original idle dimming. Raising it turns on the new layout options and keeps solar, grid, and battery labels readable at night. 100% leaves idle labels fully lit.</span>
-              <label>Frame height (aspect)</label>
-              <input type="number" step="1" min="280" max="640" data-path="scene_frame_height" value="${cfg.layout_extras === true ? safeNum(cfg.scene_frame_height, resolveSceneStyle(cfg) === 'photoreal' ? 450 : 460) : (resolveSceneStyle(cfg) === 'photoreal' ? 450 : 460)}">
-              <span class="hint">Outer window height at width 600. The sample pictures use 450. Lower = wider; higher = taller.</span>
-              <label>Top matte / crop</label>
-              <input type="number" step="1" min="-150" max="180" data-path="scene_pad_top" value="${cfg.layout_extras === true ? safeNum(cfg.scene_pad_top, 0) : 0}">
-              <label>Bottom matte / crop</label>
-              <input type="number" step="1" min="-150" max="180" data-path="scene_pad_bottom" value="${cfg.layout_extras === true ? safeNum(cfg.scene_pad_bottom, 0) : 0}">
-              <label>Matte colour (optional)</label>
-              <input data-path="scene_matte_color" value="${this._escapeHtml(cfg.layout_extras === true ? (cfg.scene_matte_color || '') : '')}" placeholder="#1c1c1c or blank for card colour">
+              ${cfg.layout_extras === true ? `
+              <label>Idle label opacity (${Math.round(clamp(safeNum(cfg.inactive_label_opacity, 0.62), 0.15, 1) * 100)}%)</label>
+              <input type="range" min="0.15" max="1" step="0.01" data-path="inactive_label_opacity" value="${clamp(safeNum(cfg.inactive_label_opacity, 0.62), 0.15, 1)}">
+              <label>Frame height</label>
+              <div class="field-with-hint">
+                <input type="number" step="1" min="280" max="640" data-path="scene_frame_height" value="${safeNum(cfg.scene_frame_height, resolveSceneStyle(cfg) === 'photoreal' ? 450 : 460)}">
+                <span class="hint">At width 600. Lower is wider.</span>
+              </div>
+              <div class="pair-line">
+                <label>Top crop</label>
+                <input type="number" step="1" min="-150" max="180" data-path="scene_pad_top" value="${safeNum(cfg.scene_pad_top, 0)}">
+                <label>Bottom crop</label>
+                <input type="number" step="1" min="-150" max="180" data-path="scene_pad_bottom" value="${safeNum(cfg.scene_pad_bottom, 0)}">
+              </div>
+              <span class="hint">+ adds a band. − crops the picture.</span>
+              <label>Matte colour</label>
+              <div class="matte-row">
+                <input type="color" data-path="scene_matte_color" data-commit="change" value="${cssHexColor(cfg.scene_matte_color, '#1c1c1c')}">
+                <button type="button" class="matte-reset" data-matte-reset ${cssHexColor(cfg.scene_matte_color, '') ? '' : 'disabled'}>Card colour</button>
+              </div>
               <label>Wire colours</label>
               <div class="wire-color-grid">
                 ${this._wireColorRow('Home', 'home')}
@@ -8553,9 +9341,7 @@
                 ${this._wireColorRow('Vehicle', 'vehicle')}
                 ${this._wireColorRow('Grid', 'grid')}
                 ${this._wireColorRow('Heat pump', 'heat_pump')}
-              </div>
-              <span class="hint">The moving trail uses this colour. The guide stays muted and an idle wire stays hidden, so the flow remains the bright part of the line.</span>
-              <span class="hint">Positive = solid band (shrinks picture). Negative = crop into the picture (cut sky/ground). Frame height sets the starting aspect so you are not stuck with 600×460 letterboxing.</span>
+              </div>` : ''}
               <label>${this._t('editor.field_smoothing', 'Smoothing (sec, 0 = off)')}</label>
               <input type="number" step="1" min="0" max="60" data-path="smoothing_seconds" value="${safeNum(cfg.smoothing_seconds, 0)}">
             </div>
@@ -8566,10 +9352,8 @@
             <h4>${this._t('editor.section_scene_positions', 'Scene positions')}</h4>
             <div class="visual-editor-btn-wrap">
               <button type="button" class="visual-editor-btn position-open-button" data-open-position-editor>${this._t('editor.position_open_button', 'Edit visually')}</button>
-              <span class="hint">Opens full-screen (hides the card preview). Yellow = the inverter. Green = labels. Red = wire points. Blue = guides, off until you tick Guides.</span>
-              <span class="hint">Card size on the dashboard: use the <b>Layout</b> tab (columns × rows). Turn on <b>Fit height to content</b> to remove grey bars above/below the picture.</span>
             </div>
-            ${this._waterTankEditorBlock(cfg, sensorIds)}
+            ${cfg.layout_extras === true ? this._waterTankEditorBlock(cfg, sensorIds) : ''}
             <details class="collapsible position-json-details" data-key="scene-json" style="margin-top:8px">
               <summary>scene_component_map JSON</summary>
               <textarea class="positions-json" data-json-path="scene_component_map" data-commit="change" spellcheck="false">${this._escapeHtml(this._jsonString('scene_component_map'))}</textarea>
@@ -8618,7 +9402,7 @@
               <span class="group-label">— or — separate sensors (always positive)</span>
               ${this._entitySelectRow(this._t('editor.sensor_grid_import', 'Grid Import Power'), 'entities.grid_import_power', powerIds('entities.grid_import_power'), this._t('editor.placeholder_sensor', '-- select sensor --'))}
               ${this._entitySelectRow(this._t('editor.sensor_grid_export', 'Grid Export Power'), 'entities.grid_export_power', powerIds('entities.grid_export_power'), this._t('editor.placeholder_sensor', '-- select sensor --'))}
-              ${(cfg.entities?.grid_import_power || cfg.entities?.grid_export_power) ? `<span class="note">grid_invert not needed when using separate import/export sensors</span>` : ''}
+              ${(cfg.entities?.grid_import_power || cfg.entities?.grid_export_power) ? `<span class="note">Separate import/export sensors do not need Invert grid sign.</span>` : ''}
             </div>
           </div>
 
@@ -8633,12 +9417,12 @@
                 <label>Invert battery sign</label>
                 <input type="checkbox" data-path="battery_invert" ${cfg.battery_invert ? 'checked' : ''}>
               </div>
-              <span class="note">Turn this on if the battery shows ▲ while it is discharging. The nodes can still light, but the flow lines stay dark until the sign matches.</span>`}
+              <span class="note">Turn on if the battery shows ▲ while discharging.</span>`}
               <hr class="group-divider">
               <span class="group-label">— or — separate sensors (always positive)</span>
               ${this._entitySelectRow(this._t('editor.sensor_battery_charge', 'Battery Charge Power'), 'entities.battery_charge_power', powerIds('entities.battery_charge_power'), this._t('editor.placeholder_sensor', '-- select sensor --'))}
               ${this._entitySelectRow(this._t('editor.sensor_battery_discharge', 'Battery Discharge Power'), 'entities.battery_discharge_power', powerIds('entities.battery_discharge_power'), this._t('editor.placeholder_sensor', '-- select sensor --'))}
-              ${(cfg.entities?.battery_charge_power || cfg.entities?.battery_discharge_power) ? `<span class="note">battery_invert not needed when using separate charge/discharge sensors</span>` : ''}
+              ${(cfg.entities?.battery_charge_power || cfg.entities?.battery_discharge_power) ? `<span class="note">Separate charge/discharge sensors do not need Invert battery sign.</span>` : ''}
               <hr class="group-divider">
               <span class="group-label">State of charge</span>
               ${this._entitySelectRow(this._t('editor.sensor_battery_level', 'Battery Level %'), 'entities.battery_level', pctIds('entities.battery_level'), this._t('editor.placeholder_sensor', '-- select sensor --'))}
@@ -8702,7 +9486,6 @@
               ${this._entitySelectRow(this._t('editor.sensor_weather', 'Weather Entity'), 'entities.weather', weatherIds, this._t('editor.placeholder_weather', '-- select weather --'))}
               ${this._entitySelectRow(this._t('editor.sensor_sun', 'Sun Entity'), 'entities.sun', sunIds, this._t('editor.placeholder_sun', '-- select sun --'))}
             </div>
-            <div class="hint">${this._t('editor.hint_entities', 'Dropdowns filtered by unit / device class.')}</div>
           </div>
 
           <!-- ⑩ Thresholds -->
@@ -8741,13 +9524,13 @@
             </div>
           </div>
 
+          ${cfg.layout_extras === true ? `
           <div class="block">
             <h4>Tap actions</h4>
             <div class="grid">
-              <span class="hint">Off until you choose an action. More-info opens the sensor. Navigate can open a Bubble Card or another dashboard. Changing an action turns on the new layout options.</span>
               ${this._nodeTapEditorRows(cfg)}
             </div>
-          </div>
+          </div>` : ''}
 
           <!-- ⑫ Background -->
           <div class="block">
@@ -8822,7 +9605,7 @@
                 </div>
               </details>
             </div>
-            <div class="hint">${this._t('editor.hint_bg_lookup', 'Lookup priority: period+weather+charging -> period+weather -> period_default -> default -> background.')}</div>
+            <div class="hint">A more specific picture wins.</div>
           </div>
 
           ${this._positionEditorModal()}
@@ -8840,6 +9623,12 @@
           this._editorVisiblePaths = new Set(this._positionWiringPathIds());
           this._positionEditorOpen = true;
           this._render();
+        });
+      });
+
+      this.shadowRoot.querySelectorAll('[data-matte-reset]').forEach((button) => {
+        button.addEventListener('click', () => {
+          this._update('scene_matte_color', '');
         });
       });
 
